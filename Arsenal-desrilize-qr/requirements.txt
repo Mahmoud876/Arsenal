@@ -1,0 +1,8 @@
+# Kiosk app (Python 3.9+). Face matching runs on the backend, so no TensorFlow here.
+opencv-python>=4.10
+pyzbar==0.1.9
+numpy
+Pillow>=10.0.0
+requests>=2.28.0
+# Only for the QR generator scripts:
+qrcode[pil]>=7.4.2

@@ -1,0 +1,14 @@
+# Backend (Docker image, Python 3.11). Versions pinned to a set verified to work together.
+fastapi==0.168.1
+uvicorn[standard]==0.57.0
+SQLAlchemy==1.4.54
+psycopg2-binary==2.9.13
+pydantic==2.14.4
+boto3==1.45.1
+python-multipart==0.0.34
+
+deepface==0.0.106
+retina-face==0.0.19
+opencv-python==4.11.0.86
+numpy==1.23.5
+tensorflow==2.12.0

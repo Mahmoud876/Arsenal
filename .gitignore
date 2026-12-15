@@ -1,0 +1,23 @@
+# Secrets for this installation
+.env
+Arsenal-desrilize-qr/kiosk.env
+
+# Generated / installed
+venv/
+.venv/
+**/node_modules/
+**/__pycache__/
+Arsenal-desrilize-qr/.build-venv/
+Arsenal-desrilize-qr/build/
+Arsenal-desrilize-qr/dist/
+Arsenal-desrilize-qr/*.spec
+stock-keeper-ui-main/dist/
+
+# Data
+backups/
+*.zip
+.kiosk-venv/
+kiosk.log
+
+# frames saved by the kiosk/scanner
+qr_scan_*.png

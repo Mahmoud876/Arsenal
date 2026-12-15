@@ -1,0 +1,4 @@
+# The image only needs requirements.txt and main.py. Keep everything else out of the build.
+*
+!requirements.txt
+!main.py

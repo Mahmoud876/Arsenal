@@ -1,0 +1,81 @@
+# Secrets come from the .env file next to this one (setup.bat creates it; see .env.example).
+services:
+  db:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: inventory_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: inventory_db
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"   # this PC only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inventory_user -d inventory_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: minio/minio
+    restart: unless-stopped
+    environment:
+      - TZ=Africa/Cairo
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    command: server /data --console-address ":9001"
+    volumes:
+      - miniodata:/data
+    ports:
+      - "127.0.0.1:9000:9000"   # photo links, this PC only (signed, expire after a day)
+      - "127.0.0.1:9001:9001"   # admin console, this PC only
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql+psycopg2://inventory_user:${POSTGRES_PASSWORD}@db:5432/inventory_db"
+      ECHO_SQL: "0"
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-false}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      SECRET_KEY: ${SECRET_KEY:-}
+      KIOSK_API_KEY: ${KIOSK_API_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      MINIO_ENDPOINT: "http://minio:9000"
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: "user-images"
+      PRESIGNED_EXPIRY_SECONDS: "86400"
+      FACE_THRESHOLD: ${FACE_THRESHOLD:-0.35}
+    ports:
+      - "127.0.0.1:8000:8000"   # this PC only; use "8000:8000" to allow other PCs (then set AUTH_REQUIRED=true)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  ui:
+    build: ./stock-keeper-ui-main
+    restart: unless-stopped
+    depends_on:
+      - web
+    ports:
+      - "127.0.0.1:8080:80"     # web UI, this PC only
+
+volumes:
+  pgdata:
+  miniodata:
