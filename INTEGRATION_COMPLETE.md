@@ -277,7 +277,7 @@ After:  Laptop quantity = 9 (decremented)
 # Check Docker is running
 docker-compose ps
 
-# Should show 3 services: web, db, minio
+# Should show 3 services: web, db, ui
 # If not, restart:
 docker-compose restart
 

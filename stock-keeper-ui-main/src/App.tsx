@@ -46,7 +46,7 @@ const App = () => {
       <div className="min-h-screen flex items-center justify-center p-6 text-center">
         <div>
           <p className="font-semibold">{error}</p>
-          <p className="text-sm text-muted-foreground mt-2">Start the backend (start.bat), then reload this page.</p>
+          <p className="text-sm text-muted-foreground mt-2">Start Arsenal with INSTALL_AND_RUN.bat or install_and_run.sh, then reload this page.</p>
         </div>
       </div>
     );

@@ -15,6 +15,7 @@ stock-keeper-ui-main/dist/
 
 # Data
 backups/
+/photos/
 *.zip
 .kiosk-venv/
 kiosk.log

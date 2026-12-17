@@ -12,6 +12,7 @@ def scan_codes_from_camera():
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
 
     if not cap.isOpened():
+        cap.release()
         print("Error: Could not open camera.")
         return
 
@@ -34,7 +35,10 @@ def scan_codes_from_camera():
         decoded_objects = decode(gray)
 
         for obj in decoded_objects:
-            decoded_data = obj.data.decode("utf-8")
+            try:
+                decoded_data = obj.data.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
             decoded_type = obj.type
 
             if decoded_data != last_decoded_data:

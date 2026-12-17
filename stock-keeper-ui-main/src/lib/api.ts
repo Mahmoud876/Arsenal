@@ -6,16 +6,18 @@ import type {
   CreateUserRequest,
   CreateTypeRequest,
   CreateItemRequest,
+  CheckoutRequest,
   TransactionRequest,
 } from '@/types/inventory';
 
-// VITE_API_URL overrides; otherwise the API is on the same machine as this page, port 8000.
+// Default to the API port on the same host as this page.
 // That way the UI also works when opened from another PC on the network.
 const API_BASE_URL =
-  import.meta.env.VITE_API_URL || `${window.location.protocol}//${window.location.hostname}:8000`;
+  import.meta.env.VITE_API_URL || `${window.location.protocol}//${window.location.hostname}:${import.meta.env.VITE_API_PORT || '8000'}`;
 
 const TOKEN_KEY = 'arsenal_token';
 export const AUTH_EVENT = 'arsenal-auth-changed';
+export const INVENTORY_REFRESH_MS = 3000;
 
 export const auth = {
   getToken: () => localStorage.getItem(TOKEN_KEY),
@@ -85,14 +87,25 @@ export const api = {
 
   // Users
   getUsers: () => request<User[]>('/users'),
-  createUser: (data: CreateUserRequest) =>
-    request<{ id: number; username: string }>('/users', { method: 'POST', body: json(data) }),
+  createUserWithPhoto(data: CreateUserRequest, file: File) {
+    const formData = new FormData();
+    formData.append('username', data.username);
+    if (data.full_name) formData.append('full_name', data.full_name);
+    formData.append('file', file);
+    return request<{ id: number; username: string; image_url: string; has_face: boolean }>(
+      '/users/with_photo', { method: 'POST', body: formData }
+    );
+  },
   updateUser: (id: number, data: { full_name?: string | null }) =>
     request<User>(`/users/${id}`, { method: 'PATCH', body: json(data) }),
   deleteUser: (id: number) => request<{ deleted: number }>(`/users/${id}`, { method: 'DELETE' }),
-  uploadUserImage(userId: number, file: File) {
+  uploadUserImage(userId: number, file: File, fullName?: string | null) {
     const formData = new FormData();
     formData.append('file', file);
+    if (fullName !== undefined) {
+      formData.append('update_name', 'true');
+      formData.append('full_name', fullName ?? '');
+    }
     return request<{ user_id: number; image_url: string; has_face: boolean }>(
       `/users/${userId}/upload_reference`, { method: 'POST', body: formData }
     );
@@ -100,6 +113,6 @@ export const api = {
 
   // Transactions
   getTransactions: (limit: number = 100) => request<Transaction[]>(`/transactions?limit=${limit}`),
-  takeItem: (data: TransactionRequest) => request<Transaction>('/take', { method: 'POST', body: json(data) }),
+  takeItem: (data: CheckoutRequest) => request<Transaction>('/take', { method: 'POST', body: json(data) }),
   returnItem: (data: TransactionRequest) => request<Transaction>('/return', { method: 'POST', body: json(data) }),
 };

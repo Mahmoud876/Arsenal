@@ -23,7 +23,6 @@ docker-compose up --build
 Services will be running at:
 - API: `http://localhost:8000`
 - Database: `postgresql://localhost:5432`
-- MinIO: `http://localhost:9000`
 
 ### Step 2: Install QR Scanner Dependencies
 ```bash

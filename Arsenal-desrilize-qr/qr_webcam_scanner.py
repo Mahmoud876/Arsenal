@@ -21,6 +21,7 @@ class WebcamQRScanner:
         self.cap = cv2.VideoCapture(self.camera_index)
         
         if not self.cap.isOpened():
+            self.cap.release()
             print("Error: Could not open webcam.")
             return False
         
@@ -38,17 +39,19 @@ class WebcamQRScanner:
         return pyzbar.decode(frame)
     
     def draw_qr_code(self, frame, decoded_obj):
+        try:
+            qr_data = decoded_obj.data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
         points = decoded_obj.polygon
-        
+
         if len(points) > 4:
-            hull = cv2.convexHull(np.array([point for point in points], dtype=np.float32))
-            points = hull
-        
-        n = len(points)
-        for j in range(n):
-            cv2.line(frame, points[j], points[(j + 1) % n], (0, 255, 0), 3)
-        
-        qr_data = decoded_obj.data.decode('utf-8')
+            points = cv2.convexHull(np.asarray(points, dtype=np.int32))
+        if len(points) > 1:
+            outline = np.asarray(points, dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(frame, [outline], True, (0, 255, 0), 3)
+
         qr_type = decoded_obj.type
         
         text = f"{qr_type}: {qr_data}"
@@ -92,6 +95,8 @@ class WebcamQRScanner:
             current_time = time.time()
             for obj in decoded_objects:
                 qr_data = self.draw_qr_code(frame, obj)
+                if qr_data is None:
+                    continue
                 
                 if qr_data != self.last_decoded_data or \
                    (current_time - self.last_decode_time) > self.decode_cooldown:

@@ -43,24 +43,33 @@ echo.
 REM ---------------------------------------------------- 3. Backend and web UI
 echo [3/6] Building and starting the backend and web UI...
 echo   First run downloads about 3 GB and takes 10-20 minutes. Later runs are quick.
-docker compose up -d --build
+docker compose up -d --build --remove-orphans
 if errorlevel 1 goto :fail
 echo.
 
 REM ------------------------------------------------------------------ 4. Wait
 echo [4/6] Waiting for the system to be ready...
-powershell -NoProfile -Command "$t=(Get-Date).AddMinutes(5); foreach($u in 'http://localhost:8000/health','http://localhost:8080/'){ while($true){ try { Invoke-WebRequest $u -UseBasicParsing -TimeoutSec 3 | Out-Null; break } catch { if((Get-Date) -gt $t){ exit 1 }; Start-Sleep 3 } } }; exit 0"
+if not defined ARSENAL_API_PORT (
+    for /f "tokens=2 delims==" %%p in ('findstr /b "ARSENAL_API_PORT=" .env') do set "ARSENAL_API_PORT=%%p"
+)
+if not defined ARSENAL_API_PORT set "ARSENAL_API_PORT=8000"
+if not defined ARSENAL_UI_PORT (
+    for /f "tokens=2 delims==" %%p in ('findstr /b "ARSENAL_UI_PORT=" .env') do set "ARSENAL_UI_PORT=%%p"
+)
+if not defined ARSENAL_UI_PORT set "ARSENAL_UI_PORT=8080"
+powershell -NoProfile -Command "$t=(Get-Date).AddMinutes(5); foreach($u in ('http://localhost:' + $env:ARSENAL_API_PORT + '/health'),('http://localhost:' + $env:ARSENAL_UI_PORT + '/')){ while($true){ try { Invoke-WebRequest $u -UseBasicParsing -TimeoutSec 3 | Out-Null; break } catch { if((Get-Date) -gt $t){ exit 1 }; Start-Sleep 3 } } }; exit 0"
 if errorlevel 1 (
     echo   The system did not start in time. Details: docker compose logs web
     goto :fail
 )
-echo   Web UI:  http://localhost:8080
-echo   API:     http://localhost:8000/docs
+echo   Web UI:  http://localhost:%ARSENAL_UI_PORT%
+echo   API:     http://localhost:%ARSENAL_API_PORT%/docs
 echo.
 
 REM ------------------------------------------------------------- 5. Kiosk app
 echo [5/6] Kiosk app (camera)...
-call :find_python
+if not exist ".kiosk-venv\Scripts\python.exe" call :find_python
+if exist ".kiosk-venv\Scripts\python.exe" goto :kiosk_install
 if not defined PY (
     echo   Python 3.9+ with tkinter was not found, so the kiosk app was skipped.
     echo   Install Python from python.org ^(tick "Add python.exe to PATH"^), then run this again.
@@ -72,6 +81,7 @@ if not exist ".kiosk-venv\Scripts\python.exe" (
     if errorlevel 1 goto :kiosk_fail
 )
 REM Install packages when requirements.txt changed since the last install.
+:kiosk_install
 fc /b "Arsenal-desrilize-qr\requirements.txt" ".kiosk-venv\installed-requirements.txt" >nul 2>&1
 if not errorlevel 1 goto :kiosk_ready
 echo   Installing kiosk packages...
@@ -95,7 +105,7 @@ echo.
 REM --------------------------------------------------------------- 6. Browser
 :browser
 echo [6/6] Opening the web UI...
-if not defined NO_BROWSER start "" http://localhost:8080
+if not defined NO_BROWSER start "" http://localhost:%ARSENAL_UI_PORT%
 echo.
 echo ==================================================
 echo   Running. To stop everything: STOP.bat

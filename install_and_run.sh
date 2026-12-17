@@ -34,32 +34,36 @@ if [ ! -f .env ]; then
         -e "s/^SECRET_KEY=change-me/SECRET_KEY=$(secret 40)/" \
         -e "s/^KIOSK_API_KEY=change-me/KIOSK_API_KEY=$(secret 32)/" \
         -e "s/^POSTGRES_PASSWORD=change-me/POSTGRES_PASSWORD=$(secret 24)/" \
-        -e "s/^MINIO_ROOT_PASSWORD=change-me/MINIO_ROOT_PASSWORD=$(secret 24)/" \
         .env.example > .env
     chmod 600 .env
     echo "  Created .env with new random passwords."
 fi
 env_value() { grep "^$1=" .env | head -1 | cut -d= -f2-; }
+api_port=${ARSENAL_API_PORT:-$(env_value ARSENAL_API_PORT)}
+api_port=${api_port:-8000}
 if [ ! -f Arsenal-desrilize-qr/kiosk.env ]; then
-    sed "s/^KIOSK_API_KEY=change-me/KIOSK_API_KEY=$(env_value KIOSK_API_KEY)/" \
+    sed -e "s|^API_URL=http://localhost:8000|API_URL=http://localhost:$api_port|" \
+        -e "s/^KIOSK_API_KEY=change-me/KIOSK_API_KEY=$(env_value KIOSK_API_KEY)/" \
         Arsenal-desrilize-qr/kiosk.env.example > Arsenal-desrilize-qr/kiosk.env
     echo "  Created Arsenal-desrilize-qr/kiosk.env."
 fi
 
 echo "[3/6] Building and starting the backend and web UI..."
 echo "  First run downloads about 3 GB and takes 10-20 minutes. Later runs are quick."
-docker compose up -d --build
+docker compose up -d --build --remove-orphans
 
 echo "[4/6] Waiting for the system to be ready..."
-for url in http://localhost:8000/health http://localhost:8080/; do
+ui_port=${ARSENAL_UI_PORT:-$(env_value ARSENAL_UI_PORT)}
+ui_url="http://localhost:${ui_port:-8080}"
+for url in "http://localhost:$api_port/health" "$ui_url/"; do
     for i in $(seq 1 100); do
         curl -sf "$url" > /dev/null && break
         if [ "$i" = 100 ]; then echo "  The system did not start in time. Details: docker compose logs web"; exit 1; fi
         sleep 3
     done
 done
-echo "  Web UI:  http://localhost:8080"
-echo "  API:     http://localhost:8000/docs"
+echo "  Web UI:  $ui_url"
+echo "  API:     http://localhost:$api_port/docs"
 
 echo "[5/6] Kiosk app (camera)..."
 PY=""
@@ -90,8 +94,8 @@ fi
 
 echo "[6/6] Opening the web UI..."
 if [ -z "$NO_BROWSER" ]; then
-    (command -v xdg-open > /dev/null && xdg-open http://localhost:8080) ||
-    (command -v open > /dev/null && open http://localhost:8080) || true
+    (command -v xdg-open > /dev/null && xdg-open "$ui_url") ||
+    (command -v open > /dev/null && open "$ui_url") || true
 fi
 
 echo "=================================================="

@@ -8,12 +8,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { ArrowDownCircle, ArrowUpCircle } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import type { CheckoutHours } from "@/types/inventory";
 
 interface TransactionDialogProps {
   type: 'take' | 'return';
 }
 
-const EMPTY_FORM = { user_id: '', serial_number: '', note: '' };
+const EMPTY_FORM = { user_id: '', serial_number: '', note: '', checkout_hours: null as CheckoutHours | null };
 
 export function TransactionDialog({ type }: TransactionDialogProps) {
   const [open, setOpen] = useState(false);
@@ -28,7 +29,13 @@ export function TransactionDialog({ type }: TransactionDialogProps) {
   const available = items?.filter((i) => (type === 'take' ? i.status === 'in' : i.status === 'out')) ?? [];
 
   const mutation = useMutation({
-    mutationFn: type === 'take' ? api.takeItem : api.returnItem,
+    mutationFn: () => {
+      const { checkout_hours, user_id, serial_number, note } = formData;
+      const transaction = { user_id: parseInt(user_id, 10), serial_number, note: note || undefined };
+      if (type === 'return') return api.returnItem(transaction);
+      if (checkout_hours === null) throw new Error("Choose a checkout period.");
+      return api.takeItem({ ...transaction, checkout_hours });
+    },
     onSuccess: () => {
       ['types', 'items', 'transactions'].forEach((key) => queryClient.invalidateQueries({ queryKey: [key] }));
       toast({ title: `Item ${type === 'take' ? 'taken' : 'returned'} successfully` });
@@ -51,11 +58,7 @@ export function TransactionDialog({ type }: TransactionDialogProps) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    mutation.mutate({
-      user_id: parseInt(formData.user_id),
-      serial_number: formData.serial_number,
-      note: formData.note || undefined,
-    });
+    mutation.mutate();
   };
 
   const Icon = type === 'take' ? ArrowDownCircle : ArrowUpCircle;
@@ -109,6 +112,23 @@ export function TransactionDialog({ type }: TransactionDialogProps) {
               </SelectContent>
             </Select>
           </div>
+          {type === 'take' && (
+            <div>
+              <Label htmlFor="checkout-hours">Checkout period</Label>
+              <Select
+                value={formData.checkout_hours?.toString() ?? ''}
+                onValueChange={(value) => setFormData({ ...formData, checkout_hours: value === '6' ? 6 : 12 })}
+              >
+                <SelectTrigger id="checkout-hours">
+                  <SelectValue placeholder="Choose 6 or 12 hours" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="6">6 hours</SelectItem>
+                  <SelectItem value="12">12 hours</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
           <div>
             <Label htmlFor="note">Note (optional)</Label>
             <Textarea
@@ -121,7 +141,8 @@ export function TransactionDialog({ type }: TransactionDialogProps) {
           <Button
             type="submit"
             className="w-full"
-            disabled={mutation.isPending || !formData.user_id || !formData.serial_number}
+            disabled={mutation.isPending || !formData.user_id || !formData.serial_number
+              || (type === 'take' && formData.checkout_hours === null)}
           >
             {mutation.isPending ? 'Processing...' : `${type === 'take' ? 'Take' : 'Return'} Item`}
           </Button>

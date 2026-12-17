@@ -24,30 +24,16 @@ export function AddUserDialog() {
   };
 
   const mutation = useMutation({
-    mutationFn: async () => {
-      const user = await api.createUser({
+    mutationFn: () => {
+      if (!imageFile) throw new Error("A face photo is required.");
+      return api.createUserWithPhoto({
         username: formData.username.trim(),
         full_name: formData.full_name.trim() || undefined,
-      });
-      if (!imageFile) return { photoError: null as string | null };
-      try {
-        await api.uploadUserImage(user.id, imageFile);
-        return { photoError: null };
-      } catch (e) {
-        return { photoError: (e as Error).message };
-      }
+      }, imageFile);
     },
-    onSuccess: ({ photoError }) => {
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['users'] });
-      if (photoError) {
-        toast({
-          title: "User created, but the photo was not accepted",
-          description: `${photoError}. Use Edit on the Users tab to try another photo.`,
-          variant: "destructive",
-        });
-      } else {
-        toast({ title: "User created successfully" });
-      }
+      toast({ title: "User created successfully" });
       setOpen(false);
       reset();
     },
@@ -58,6 +44,7 @@ export function AddUserDialog() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!imageFile) return;
     mutation.mutate();
   };
 
@@ -91,9 +78,9 @@ export function AddUserDialog() {
               onChange={(e) => setFormData({ ...formData, full_name: e.target.value })}
             />
           </div>
-          <PhotoInput id="photo" label="Face photo (needed for the kiosk)" onChange={setImageFile} />
-          <Button type="submit" className="w-full" disabled={mutation.isPending || !formData.username.trim()}>
-            {mutation.isPending ? (imageFile ? 'Creating and checking face...' : 'Creating...') : 'Create User'}
+          <PhotoInput id="photo" label="Face photo (required; needed for the kiosk)" onChange={setImageFile} required />
+          <Button type="submit" className="w-full" disabled={mutation.isPending || !formData.username.trim() || !imageFile}>
+            {mutation.isPending ? 'Checking face and creating...' : 'Create User'}
           </Button>
         </form>
       </DialogContent>

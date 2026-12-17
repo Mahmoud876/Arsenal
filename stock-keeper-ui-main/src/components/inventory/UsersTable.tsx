@@ -9,7 +9,7 @@ import { EditUserDialog } from "./EditUserDialog";
 import { ConfirmDeleteButton } from "./ConfirmDeleteButton";
 
 export function UsersTable() {
-  const { data: users, isLoading } = useQuery({ queryKey: ['users'], queryFn: api.getUsers });
+  const { data: users, isLoading, isError } = useQuery({ queryKey: ['users'], queryFn: api.getUsers });
 
   const getInitials = (name?: string | null, username?: string) => {
     if (name) {
@@ -29,6 +29,8 @@ export function UsersTable() {
       <CardContent>
         {isLoading ? (
           <div className="text-center py-8 text-muted-foreground">Loading users...</div>
+        ) : isError ? (
+          <div role="alert" className="text-center py-8 text-destructive">Could not load users.</div>
         ) : !users?.length ? (
           <div className="text-center py-8 text-muted-foreground">No users yet. Use "Add User".</div>
         ) : (

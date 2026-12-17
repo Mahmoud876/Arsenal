@@ -14,11 +14,20 @@ import { useToast } from "@/hooks/use-toast";
 import { format } from "date-fns";
 import type { Item } from "@/types/inventory";
 
+function formatCheckoutDuration(seconds: number) {
+  const minutes = Math.floor(seconds / 60);
+  if (minutes === 0) return "less than 1 min";
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor(minutes / 60) % 24;
+  const remainder = minutes % 60;
+  return [days && `${days}d`, hours && `${hours}h`, remainder && `${remainder}m`].filter(Boolean).join(' ');
+}
+
 export function ItemsTable() {
   const [searchTerm, setSearchTerm] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const { toast } = useToast();
-  const { data: items, isLoading } = useQuery({ queryKey: ['items'], queryFn: api.getItems });
+  const { data: items, isLoading, isError } = useQuery({ queryKey: ['items'], queryFn: api.getItems });
 
   const term = searchTerm.toLowerCase();
   const filteredItems = items?.filter(item =>
@@ -58,7 +67,7 @@ export function ItemsTable() {
             <Button
               variant="outline"
               className="gap-2"
-              disabled={selectedItems.length === 0}
+              disabled={isError || selectedItems.length === 0}
               onClick={() => print(selectedItems)}
             >
               <Printer className="h-4 w-4" />
@@ -79,6 +88,8 @@ export function ItemsTable() {
       <CardContent>
         {isLoading ? (
           <div className="text-center py-8 text-muted-foreground">Loading items...</div>
+        ) : isError ? (
+          <div role="alert" className="text-center py-8 text-destructive">Could not load inventory items.</div>
         ) : !items?.length ? (
           <div className="text-center py-8 text-muted-foreground">
             No items yet. Create a type first, then use "Add Item".
@@ -112,7 +123,21 @@ export function ItemsTable() {
                   <TableCell>
                     {item.status === 'in'
                       ? <Badge variant="success">In armory</Badge>
-                      : <Badge variant="warning">Checked out</Badge>}
+                      : (
+                        <div className="flex flex-col items-start gap-1">
+                          <Badge variant={item.overdue ? 'destructive' : 'warning'}>
+                            {item.overdue ? 'Overdue' : 'Checked out'}
+                          </Badge>
+                          {item.checked_out_seconds != null && (
+                            <span className="text-xs text-muted-foreground">
+                              Out for {formatCheckoutDuration(item.checked_out_seconds)}
+                            </span>
+                          )}
+                          <span className="text-xs text-muted-foreground">
+                            {item.due_at ? `Due ${format(new Date(item.due_at), 'MMM d, HH:mm')}` : 'No return deadline'}
+                          </span>
+                        </div>
+                      )}
                   </TableCell>
                   <TableCell>
                     {item.holder_name ? (

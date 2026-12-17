@@ -3,8 +3,8 @@
 Tracks every item by serial number: who holds it, since when, stock per type, and the full
 take/return history. People identify themselves at a kiosk by face, then scan the item's QR label.
 
-Everything runs on **one PC**. The API, web UI and photo storage only accept connections from
-that PC, so there is no login.
+Everything runs on **one PC** by default. The API and web UI only accept connections from that PC,
+so there is no login. Reference photos are stored in the project-root `photos/` folder.
 
 ## Quick start
 
@@ -25,7 +25,8 @@ Your data and passwords are always kept. **`STOP.bat`** (or `bash stop.sh`) stop
 | Part | Folder / file | What it is |
 |---|---|---|
 | Start / stop | `INSTALL_AND_RUN.bat`, `STOP.bat` (`.sh` for Linux/macOS) | One-click install + run, and stop |
-| Backend | `main.py`, `docker-compose.yml`, `dockerfile` | API, PostgreSQL database and MinIO photo storage, run by Docker |
+| Backend | `main.py`, `docker-compose.yml`, `dockerfile` | API and PostgreSQL database, run by Docker |
+| Reference photos | `photos/` (created automatically) | Local photo files served through expiring API links |
 | Web UI | `stock-keeper-ui-main/` | Manage types, items, users; take/return; print QR labels. Runs in Docker. |
 | Kiosk app | `Arsenal-desrilize-qr/qr_scanner_gui.py` | Camera app: recognises the face, then scans the item QR |
 | Backup | `backup.bat`, `restore.bat` | Save and restore all data and photos |
@@ -51,8 +52,16 @@ Your data and passwords are always kept. **`STOP.bat`** (or `bash stop.sh`) stop
 1. The person stands in front of the camera until their name appears.
 2. They show the item's QR label within 30 seconds.
 3. The kiosk decides: if they hold that item it is **returned**, otherwise it is **taken**.
+   For a checkout, choose a **6-hour** or **12-hour** period. Returns take effect immediately.
+
+If the kiosk says a scan was unconfirmed, identify yourself and scan the same item again.
+The kiosk saves the original scan ID in its local application-data folder before sending
+the request. It reuses that ID after a kiosk restart under the same OS account and API URL.
+API clients calling `POST /scan` must send a UUID in `scan_id` and reuse it for retries.
 
 Take and return also work from the web UI (buttons above the tables).
+The **Items** tab shows when each checkout is due, how long the item has been out, and an
+**Overdue** flag once its return deadline passes. The item stays checked out until it is returned.
 
 ### Rules the system enforces
 
@@ -75,7 +84,18 @@ Settings are in `kiosk.env` next to the script or the .exe:
 
 - **`backup.bat`** saves the database and all photos to `backups\` (for example
   `db-20261216-000750.sql` and `photos-20261216-000750.tar.gz`). Copy that folder to another disk regularly.
-- **`restore.bat 20261216-000750`** puts that backup back. It **replaces** all current data and asks you to type YES.
+- **`restore.bat 20261216-000750`** uses both files from the same backup. It **replaces** all current data and asks you to type YES.
+
+### Upgrading from MinIO photo storage
+
+If the old instance has photos, export its `user-images` bucket into `photos/` before starting the
+updated stack. Preserve the object paths so each photo lands at `photos/users/YYYYMMDD/<id>.jpg`.
+With the MinIO Client configured for the old instance under an alias named `old`, run
+`mc mirror old/user-images ./photos` from the project root. The database already uses those paths.
+
+For an older `photos-*.tar.gz` backup, restore its photo volume with the previous release first,
+then export the bucket. Repack the exported files with `tar -czf <archive> -C photos .` and use the
+new archive alongside the original database dump with the same timestamp.
 
 ## Moving to another PC
 
@@ -90,7 +110,9 @@ Settings are in `kiosk.env` next to the script or the .exe:
 | Setting | Meaning |
 |---|---|
 | `AUTH_REQUIRED` | `false` (default): no login, this PC only. See below to allow other PCs. |
-| `POSTGRES_PASSWORD`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Database and photo storage passwords, random per installation |
+| `ARSENAL_API_PORT` | Local API port, default `8000`. If you change it, update `API_URL` in `Arsenal-desrilize-qr/kiosk.env` and rerun the launcher to rebuild the web UI. |
+| `ARSENAL_UI_PORT` | Local web UI port, default `8080`. |
+| `POSTGRES_PASSWORD` | Database password, random per installation |
 | `FACE_THRESHOLD` | Face match strictness, default `0.35`; lower is stricter |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `SECRET_KEY`, `KIOSK_API_KEY` | Used only when `AUTH_REQUIRED=true` |
 
@@ -100,8 +122,7 @@ After changing `.env`, run `docker compose up -d`.
 
 1. In `.env` set `AUTH_REQUIRED=true` (the web UI then asks for `ADMIN_USERNAME` / `ADMIN_PASSWORD`,
    and the kiosk needs `KIOSK_API_KEY` in its `kiosk.env`).
-2. In `docker-compose.yml` change `127.0.0.1:8000:8000` to `8000:8000` and `127.0.0.1:9000:9000` to `9000:9000`.
-   Also change `127.0.0.1:8080:80` to `8080:80` for the web UI.
+2. In `docker-compose.yml` remove `127.0.0.1:` from the API and web UI port mappings.
 3. Run `docker compose up -d`. Other PCs open `http://<this PC's address>:8080`.
 
 ## Troubleshooting
@@ -110,7 +131,7 @@ After changing `.env`, run `docker compose up -d`.
 |---|---|
 | Web UI says it cannot reach the server | Start Docker Desktop, then `INSTALL_AND_RUN.bat`. Check `docker compose ps`. |
 | API does not start | `docker compose logs web` |
-| Port already in use (8000, 8080, 9000 or 5432) | Another program uses it; close it, or change the left-hand port in `docker-compose.yml`. |
+| Port already in use (8000, 8080 or 5432) | Another program uses it; close it, or change the left-hand port in `docker-compose.yml`. |
 | Kiosk window does not open | Run `.kiosk-venv\Scripts\python.exe Arsenal-desrilize-qr\qr_scanner_gui.py` to see the error. |
 | Kiosk: "Face not recognised" | Check the user shows "Registered"; try a clearer photo; good front lighting helps. |
 | Kiosk: wrong camera | Set `CAMERA_INDEX=1` in `kiosk.env`. |

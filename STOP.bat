@@ -8,7 +8,13 @@ powershell -NoProfile -Command "$me = (Resolve-Path 'Arsenal-desrilize-qr\qr_sca
 
 echo Stopping the backend and web UI...
 docker compose stop
+if errorlevel 1 (
+    echo Docker could not stop the backend and web UI.
+    if not defined NO_PAUSE pause
+    exit /b 1
+)
 
 echo.
 echo Stopped. Data is kept. Start again with INSTALL_AND_RUN.bat
 if not defined NO_PAUSE pause
+exit /b 0

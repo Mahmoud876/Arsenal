@@ -3,6 +3,11 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "allowScripts": {
+    "@swc/core@1.15.1": true,
+    "esbuild@0.21.5": true,
+    "esbuild@0.25.12": true
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",

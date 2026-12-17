@@ -17,8 +17,7 @@ if (-not (Test-Path $envFile)) {
         -replace 'ADMIN_PASSWORD=change-me', ('ADMIN_PASSWORD=' + (New-Secret 12)) `
         -replace 'SECRET_KEY=change-me', ('SECRET_KEY=' + (New-Secret 40)) `
         -replace 'KIOSK_API_KEY=change-me', ('KIOSK_API_KEY=' + (New-Secret 32)) `
-        -replace 'POSTGRES_PASSWORD=change-me', ('POSTGRES_PASSWORD=' + (New-Secret 24)) `
-        -replace 'MINIO_ROOT_PASSWORD=change-me', ('MINIO_ROOT_PASSWORD=' + (New-Secret 24))
+        -replace 'POSTGRES_PASSWORD=change-me', ('POSTGRES_PASSWORD=' + (New-Secret 24))
     [IO.File]::WriteAllText($envFile, $content, $utf8)
     Write-Host 'Created .env with new random passwords.'
 }
@@ -29,7 +28,11 @@ function Get-EnvValue([string]$name) {
 }
 
 if (-not (Test-Path $kioskFile)) {
+    $apiPort = $env:ARSENAL_API_PORT
+    if (-not $apiPort) { $apiPort = Get-EnvValue 'ARSENAL_API_PORT' }
+    if (-not $apiPort) { $apiPort = '8000' }
     $kiosk = (Get-Content (Join-Path $root 'Arsenal-desrilize-qr\kiosk.env.example') -Raw) `
+        -replace 'API_URL=http://localhost:8000', ('API_URL=http://localhost:' + $apiPort) `
         -replace 'KIOSK_API_KEY=change-me', ('KIOSK_API_KEY=' + (Get-EnvValue 'KIOSK_API_KEY'))
     [IO.File]::WriteAllText($kioskFile, $kiosk, $utf8)
     Write-Host 'Created Arsenal-desrilize-qr\kiosk.env.'

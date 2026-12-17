@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { api, INVENTORY_REFRESH_MS } from "@/lib/api";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { History, TrendingDown, TrendingUp } from "lucide-react";
@@ -7,9 +7,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { format } from "date-fns";
 
 export function TransactionsTable() {
-  const { data: transactions, isLoading } = useQuery({
+  const { data: transactions, isLoading, isError } = useQuery({
     queryKey: ['transactions'],
     queryFn: () => api.getTransactions(50),
+    refetchInterval: INVENTORY_REFRESH_MS,
   });
 
   return (
@@ -23,6 +24,8 @@ export function TransactionsTable() {
       <CardContent>
         {isLoading ? (
           <div className="text-center py-8 text-muted-foreground">Loading transactions...</div>
+        ) : isError ? (
+          <div role="alert" className="text-center py-8 text-destructive">Could not load transactions.</div>
         ) : (
           <Table>
             <TableHeader>

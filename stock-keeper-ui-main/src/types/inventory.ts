@@ -18,6 +18,9 @@ export interface Item {
   holder_user_id: number | null;
   holder_name: string | null;
   taken_at: string | null;
+  due_at: string | null;
+  overdue: boolean;
+  checked_out_seconds: number | null;
 }
 
 export interface User {
@@ -59,4 +62,10 @@ export interface TransactionRequest {
   user_id: number;
   serial_number: string;
   note?: string;
+}
+
+export type CheckoutHours = 6 | 12;
+
+export interface CheckoutRequest extends TransactionRequest {
+  checkout_hours: CheckoutHours;
 }

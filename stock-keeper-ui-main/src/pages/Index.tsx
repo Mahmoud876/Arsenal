@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { api, auth } from "@/lib/api";
+import { api, auth, INVENTORY_REFRESH_MS } from "@/lib/api";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { StatsCard } from "@/components/inventory/StatsCard";
@@ -14,8 +14,11 @@ import { TransactionDialog } from "@/components/inventory/TransactionDialog";
 import { Package, Users, LogOut, Warehouse, ArrowRightLeft } from "lucide-react";
 
 const Index = ({ showLogout = false }: { showLogout?: boolean }) => {
-  const { data: items } = useQuery({ queryKey: ['items'], queryFn: api.getItems });
-  const { data: users } = useQuery({ queryKey: ['users'], queryFn: api.getUsers });
+  const { data: items, isError: itemsError } = useQuery({
+    queryKey: ['items'], queryFn: api.getItems, refetchInterval: INVENTORY_REFRESH_MS,
+  });
+  const { data: users, isError: usersError } = useQuery({ queryKey: ['users'], queryFn: api.getUsers });
+  const itemsUnavailable = !items || itemsError;
 
   const totalItems = items?.length || 0;
   const inArmory = items?.filter((i) => i.status === 'in').length || 0;
@@ -51,10 +54,10 @@ const Index = ({ showLogout = false }: { showLogout?: boolean }) => {
       <main className="container mx-auto px-6 py-8">
         {/* Stats Overview */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
-          <StatsCard title="Total Items" value={totalItems} icon={Package} variant="default" />
-          <StatsCard title="In Armory" value={inArmory} icon={Warehouse} variant="success" />
-          <StatsCard title="Checked Out" value={checkedOut} icon={ArrowRightLeft} variant="warning" />
-          <StatsCard title="Users" value={totalUsers} icon={Users} variant="default" />
+          <StatsCard title="Total Items" value={itemsUnavailable ? '—' : totalItems} icon={Package} variant="default" />
+          <StatsCard title="In Armory" value={itemsUnavailable ? '—' : inArmory} icon={Warehouse} variant="success" />
+          <StatsCard title="Checked Out" value={itemsUnavailable ? '—' : checkedOut} icon={ArrowRightLeft} variant="warning" />
+          <StatsCard title="Users" value={!users || usersError ? '—' : totalUsers} icon={Users} variant="default" />
         </div>
 
         {/* Tabs for different sections */}

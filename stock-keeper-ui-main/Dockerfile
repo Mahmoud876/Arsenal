@@ -4,8 +4,8 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY . .
-# Empty VITE_API_URL: the UI calls the API on the same host it was opened from, port 8000.
-ENV VITE_API_URL=
+ARG VITE_API_PORT=8000
+ENV VITE_API_PORT=$VITE_API_PORT
 RUN npm run build
 
 FROM nginx:1.27-alpine

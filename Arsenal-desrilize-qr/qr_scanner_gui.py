@@ -7,8 +7,8 @@ Flow:
        - hide FACE box
        - show QR box only (with 30s countdown)
   3) In WAIT_QR: wait for a QR code.
-  4) When QR is scanned -> send /scan: the backend RETURNS the item if this user holds it,
-     otherwise TAKES it. Then reset to WAIT_FACE.
+  4) When QR is scanned -> return the holder's item, or prompt for a checkout period
+     before taking an available item. Then reset to WAIT_FACE.
   5) If no QR within 30 seconds -> reset to WAIT_FACE and show FACE box again.
 
 Face matching runs on the backend (/recognize_image), so this app needs no face model.
@@ -31,6 +31,9 @@ import requests
 import os
 import sys
 import time
+import sqlite3
+
+from pending_scans import PendingScans, default_scan_state_path
 
 
 def load_config():
@@ -79,7 +82,8 @@ class QRScannerGUI:
         self.current_user = None          # user dict when face recognized
         self.mode = "WAIT_FACE"           # or "WAIT_QR"
         self.processing_face = False      # avoid overlapping DeepFace calls
-        self.processing_tx = False        # avoid overlapping /take calls
+        self.processing_tx = False        # keep one scan in flight at a time
+        self.pending_scans = PendingScans(default_scan_state_path())
         self.qr_deadline = None           # timestamp when QR timeout occurs
         self.status_hold_until = 0.0      # keep result messages visible until this time
 
@@ -351,6 +355,11 @@ class QRScannerGUI:
             )
             if resp.status_code in (401, 403):
                 raise PermissionError(f"kiosk key rejected: check KIOSK_API_KEY in {CONFIG_PATH}")
+            if resp.status_code == 503:
+                self.update_status_error("Face recognition is busy. Please wait and try again.")
+                time.sleep(2)
+                self.processing_face = False
+                return
             resp.raise_for_status()
             res = resp.json()
         except Exception as e:
@@ -402,11 +411,17 @@ class QRScannerGUI:
 
         try:
             data = json.loads(raw_data)
+        except json.JSONDecodeError:
+            data = None
+        except RecursionError:
+            return None
+
+        if isinstance(data, dict):
             data_dict = {
-                "serial": data.get("serial", data.get("Serial", data.get("SERIAL", raw_data.strip()))),
+                "serial": data.get("serial", data.get("Serial", data.get("SERIAL"))),
                 "category": data.get("category", data.get("name", data.get("Category", data.get("Name", "N/A"))))
             }
-        except:
+        else:
             # fallback parsing
             if "\n" in raw_data or "\r" in raw_data:
                 lines = raw_data.replace("\r\n", "\n").split("\n")
@@ -445,7 +460,14 @@ class QRScannerGUI:
             else:
                 data_dict = {"serial": raw_data.strip(), "category": "N/A"}
 
-        return data_dict
+        serial = data_dict["serial"]
+        category = data_dict["category"]
+        if not isinstance(serial, str) or not isinstance(category, str):
+            return None
+        serial = serial.strip()
+        if not serial or len(serial) > 128:
+            return None
+        return {"serial": serial, "category": category.strip() or "N/A"}
     
     def start_scanning(self):
         """Start the webcam and begin scanning automatically."""
@@ -519,7 +541,7 @@ class QRScannerGUI:
                 cv2.putText(frame, text, (text_x, text_y), font, font_scale, (255, 255, 255), thickness)
 
                 # Try recognizing face (one thread at a time)
-                if not self.processing_face:
+                if not self.processing_face and not self.processing_tx:
                     self.processing_face = True
                     frame_copy = frame.copy()
                     threading.Thread(
@@ -563,7 +585,11 @@ class QRScannerGUI:
                     # Look for QR codes
                     decoded_objects = pyzbar.decode(frame)
                     for obj in decoded_objects:
-                        qr_data = obj.data.decode('utf-8')
+                        try:
+                            qr_data = obj.data.decode("utf-8")
+                        except UnicodeDecodeError:
+                            self.update_status_error("QR code must contain text")
+                            continue
                         cv2.putText(frame, "QR Detected", (obj.rect.left, obj.rect.top - 10),
                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
                         
@@ -587,15 +613,21 @@ class QRScannerGUI:
             self.video_label.image = photo
 
     def _handle_qr_scan(self, qr_data):
-        """Worker: given QR data, perform /take for current user, reset to WAIT_FACE."""
+        """Validate the QR code and submit it for the recognized user."""
         item_dict = self.parse_qr_data(qr_data)
 
         def _ui_and_tx():
             # If somehow user disappeared, just ignore
             if not self.current_user:
                 self.status_var.set("⚠️ No user for this QR scan.")
+                self.processing_tx = False
+            elif item_dict is None:
+                self.update_status_error("Invalid item QR code")
+                self.processing_tx = False
+                return
             else:
-                self.scan_item(item_dict, qr_data)
+                if not self.scan_item(item_dict, qr_data):
+                    self.processing_tx = False
 
             # Reset for next cycle (next user)
             self.current_user = None
@@ -608,7 +640,6 @@ class QRScannerGUI:
 
         # Run UI + scan in main thread
         self.root.after(0, _ui_and_tx)
-        self.processing_tx = False
 
     # ---------------- ITEM + BACKEND SYNC ----------------
 
@@ -620,7 +651,7 @@ class QRScannerGUI:
         if not self.current_user:
             # Should not happen in normal flow
             self.status_var.set("⚠️ Face not recognized for this scan")
-            return
+            return False
         
         self.serial_var.set(serial)
         self.category_var.set(category)
@@ -653,42 +684,118 @@ class QRScannerGUI:
             # Capture the user now: the kiosk resets current_user right after this call.
             user_id = self._get_user_id_from_database()
             threading.Thread(target=self.sync_to_backend, args=(serial, user_id), daemon=True).start()
+            return True
+        return False
     
     def flash_field(self, widget):
         """Create a flash effect on a widget."""
         original_bg = widget.cget("bg")
         widget.config(bg="#2ecc71")
         self.root.after(200, lambda: widget.config(bg=original_bg))
-    
+
+    def choose_checkout_hours(self, serial_number):
+        """Collect a duration on the Tk thread while the scan worker waits."""
+        finished = threading.Event()
+        choice = None
+
+        def show():
+            dialog = tk.Toplevel(self.root)
+            dialog.title("Checkout period")
+            dialog.transient(self.root)
+            dialog.resizable(False, False)
+
+            def close(hours=None):
+                nonlocal choice
+                choice = hours
+                dialog.after_cancel(timeout)
+                dialog.destroy()
+                finished.set()
+
+            tk.Label(dialog, text=f"How long will {serial_number} be checked out?", padx=20, pady=14).pack()
+            buttons = tk.Frame(dialog)
+            buttons.pack(pady=(0, 14))
+            tk.Button(buttons, text="6 hours", width=10, command=lambda: close(6)).pack(side=tk.LEFT, padx=4)
+            tk.Button(buttons, text="12 hours", width=10, command=lambda: close(12)).pack(side=tk.LEFT, padx=4)
+            tk.Button(buttons, text="Cancel", width=10, command=close).pack(side=tk.LEFT, padx=4)
+            dialog.protocol("WM_DELETE_WINDOW", close)
+            dialog.bind("<Escape>", lambda _event: close())
+            timeout = dialog.after(30_000, close)
+            dialog.wait_visibility()
+            dialog.grab_set()
+            dialog.focus_set()
+
+        self.root.after(0, show)
+        return choice if finished.wait(35) else None
+
     def sync_to_backend(self, serial_number, user_id):
-        """Send the scan: the backend returns the item if this user holds it, otherwise takes it."""
+        """Send the current scan and save the selected period before retrying a checkout."""
+        scan_key = (self.api_url, user_id, serial_number)
         try:
             if not user_id:
                 self.update_status_error("User not found in database")
                 return
 
-            response = self.http.post(
-                f"{self.api_url}/scan",
-                json={"user_id": user_id, "serial_number": serial_number},
-                timeout=10
-            )
+            def send(pending):
+                return self.http.post(
+                    f"{self.api_url}/scan",
+                    json={
+                        "user_id": user_id, "serial_number": serial_number,
+                        "scan_id": pending.scan_id, "checkout_hours": pending.checkout_hours,
+                    },
+                    timeout=10,
+                )
+
+            pending = self.pending_scans.get_or_create(*scan_key)
+            response = send(pending)
+            if response.status_code == 422 and pending.checkout_hours is None:
+                detail = response.json().get("detail")
+                if isinstance(detail, dict) and detail.get("code") == "checkout_duration_required":
+                    hours = self.choose_checkout_hours(serial_number)
+                    if hours is None:
+                        self.update_status_error("Checkout canceled")
+                        return
+                    pending = self.pending_scans.get_or_create(*scan_key, checkout_hours=hours)
+                    response = send(pending)
 
             if response.status_code == 200:
-                action = response.json().get("action", "take")
+                result = response.json()
+                action = result["action"]
+                transaction = result["transaction"]
+                if (
+                    action not in ("take", "return")
+                    or transaction["user_id"] != user_id
+                    or transaction["sku"] != serial_number
+                ):
+                    raise ValueError("The server response did not confirm this scan")
+                self.pending_scans.complete(*scan_key, pending.scan_id)
                 self.update_status_success(serial_number, action)
+            elif response.status_code >= 500 or response.status_code in (408, 429):
+                self.update_status_error("Scan not confirmed. Scan the same item again to check the result.")
             else:
                 try:
                     error_msg = response.json().get("detail", response.text)
                 except ValueError:
                     error_msg = response.text or f"HTTP {response.status_code}"
-                self.update_status_error(f"Not recorded: {error_msg}")
+                if isinstance(error_msg, dict):
+                    error_msg = error_msg.get("message", error_msg)
+                missing_record = (
+                    response.status_code == 404 and isinstance(error_msg, str)
+                    and error_msg.startswith(("user not found: ", "item not found: "))
+                )
+                if response.status_code in (409, 422) or missing_record:
+                    self.pending_scans.complete(*scan_key, pending.scan_id)
+                    self.update_status_error(f"Not recorded: {error_msg}")
+                else:
+                    self.update_status_error(f"Scan not confirmed: {error_msg}")
 
-        except requests.exceptions.ConnectionError:
-            self.update_status_error("Cannot connect to API server")
-        except requests.exceptions.Timeout:
-            self.update_status_error("API request timeout")
+        except requests.exceptions.RequestException:
+            self.update_status_error("Scan not confirmed. Scan the same item again to check the result.")
+        except (OSError, sqlite3.Error):
+            self.update_status_error("Could not save the scan retry record. Check kiosk storage and try again.")
         except Exception as e:
             self.update_status_error(f"Sync error: {str(e)}")
+        finally:
+            self.processing_tx = False
     
     def _get_user_id_from_database(self):
         """Get user_id from current_user."""

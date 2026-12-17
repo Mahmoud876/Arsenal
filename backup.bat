@@ -12,10 +12,8 @@ docker compose exec -T db pg_dump -U inventory_user -d inventory_db --clean --if
 if errorlevel 1 goto :error
 
 echo Backing up photos...
-set MINIO_ID=
-for /f %%i in ('docker compose ps -q minio') do set MINIO_ID=%%i
-if "%MINIO_ID%"=="" ( echo   MinIO is not running. & goto :error )
-docker run --rm --volumes-from %MINIO_ID% -v "%CD%\backups:/backup" alpine tar czf /backup/photos-%TS%.tar.gz -C /data .
+if not exist photos mkdir photos
+tar -czf "backups\photos-%TS%.tar.gz" -C photos .
 if errorlevel 1 goto :error
 
 echo.

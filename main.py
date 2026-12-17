@@ -21,16 +21,20 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import BoundedSemaphore
+from typing import Annotated, Literal, Optional, List, Dict
 
 import cv2
 import numpy as np
 from deepface import DeepFace
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Depends, Request
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints, field_validator
 
 from sqlalchemy import (
     create_engine, Column, Integer, String, DateTime, Text, ForeignKey,
@@ -39,9 +43,6 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 from sqlalchemy.dialects.postgresql import JSONB
-
-import boto3
-from botocore.client import Config
 
 log = logging.getLogger("arsenal")
 logging.basicConfig(level=logging.INFO)
@@ -77,15 +78,13 @@ TOKEN_HOURS = int(os.getenv("TOKEN_HOURS", "12"))
 
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
 
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
-# Address browsers use to reach MinIO. Empty = same host the API was called on, port 9000.
-MINIO_PUBLIC_ENDPOINT = os.getenv("MINIO_PUBLIC_ENDPOINT", "").strip()
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
-MINIO_BUCKET = os.getenv("MINIO_BUCKET", "user-images")
-PRESIGNED_EXPIRY = int(os.getenv("PRESIGNED_EXPIRY_SECONDS", "86400"))
+PHOTO_DIR = Path(__file__).resolve().parent / "photos"
+PHOTO_KEY_PATTERN = r"users/[0-9]{8}/[0-9a-f]{32}\.jpg"
+PHOTO_LINK_SECONDS = 86400
 
 FACE_THRESHOLD = float(os.getenv("FACE_THRESHOLD", "0.35"))
+FACE_INFERENCE_SLOT = BoundedSemaphore(1)
+FACE_QUEUE_TIMEOUT_SECONDS = 10
 
 # -----------------------------------------------------------------------------
 # App
@@ -106,50 +105,68 @@ SessionLocal = sessionmaker(bind=engine, future=True)
 Base = declarative_base()
 
 # -----------------------------------------------------------------------------
-# MinIO
+# Photo storage
 # -----------------------------------------------------------------------------
 
-def _s3_client(endpoint: str):
-    return boto3.client(
-        "s3",
-        endpoint_url=endpoint,
-        aws_access_key_id=MINIO_ACCESS_KEY,
-        aws_secret_access_key=MINIO_SECRET_KEY,
-        config=Config(signature_version="s3v4"),
-        region_name="us-east-1",
-    )
+def photo_signature(photo_key: str, expires: int) -> str:
+    message = f"photo:{photo_key}:{expires}".encode()
+    return hmac.new(SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
 
 
-s3 = _s3_client(MINIO_ENDPOINT)
-_presign_clients: Dict[str, object] = {}
-
-
-def _public_endpoint(request: Optional[Request]) -> str:
-    if MINIO_PUBLIC_ENDPOINT:
-        return MINIO_PUBLIC_ENDPOINT
-    host = request.url.hostname if request else "localhost"
-    return f"http://{host}:9000"
-
-
-def presigned_url(object_key: Optional[str], request: Optional[Request]) -> Optional[str]:
-    """Fresh link to a stored photo, signed for the address the caller can reach."""
-    if not object_key:
+def photo_url(photo_key: Optional[str], request: Request) -> Optional[str]:
+    if not photo_key or not re.fullmatch(PHOTO_KEY_PATTERN, photo_key):
         return None
-    endpoint = _public_endpoint(request)
-    client = _presign_clients.get(endpoint)
-    if client is None:
-        client = _presign_clients[endpoint] = _s3_client(endpoint)
-    return client.generate_presigned_url(
-        "get_object",
-        Params={"Bucket": MINIO_BUCKET, "Key": object_key},
-        ExpiresIn=PRESIGNED_EXPIRY,
+    expires = int(time.time()) + PHOTO_LINK_SECONDS
+    return str(request.url_for("get_photo", photo_key=photo_key).include_query_params(
+        expires=expires, signature=photo_signature(photo_key, expires),
+    ))
+
+
+def save_photo(data: bytes) -> str:
+    date = datetime.now(timezone.utc).strftime("%Y%m%d")
+    photo_key = f"users/{date}/{uuid.uuid4().hex}.jpg"
+    path = PHOTO_DIR / photo_key
+    temp_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            temp_path = Path(temp.name)
+            temp.write(data)
+        temp_path.replace(path)
+    except OSError:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+        log.exception("Could not save reference photo")
+        raise HTTPException(500, "could not save reference photo")
+    return photo_key
+
+
+@app.get("/photos/{photo_key:path}")
+def get_photo(photo_key: str, expires: int, signature: str):
+    if not re.fullmatch(PHOTO_KEY_PATTERN, photo_key):
+        raise HTTPException(404, "photo not found")
+    if expires <= time.time() or not hmac.compare_digest(signature.encode(), photo_signature(photo_key, expires).encode()):
+        raise HTTPException(403, "invalid or expired photo link")
+
+    path = (PHOTO_DIR / photo_key).resolve()
+    if not path.is_relative_to(PHOTO_DIR.resolve()) or not path.is_file():
+        raise HTTPException(404, "photo not found")
+
+    # Older photos also use .jpg keys, even when their contents are another image format.
+    with path.open("rb") as photo:
+        header = photo.read(12)
+    image_types = (
+        (b"\xff\xd8\xff", "image/jpeg"),
+        (b"\x89PNG\r\n\x1a\n", "image/png"),
+        (b"GIF8", "image/gif"),
+        (b"BM", "image/bmp"),
+        (b"II*\x00", "image/tiff"),
+        (b"MM\x00*", "image/tiff"),
     )
-
-
-def upload_bytes_to_minio(data: bytes, content_type: str = "image/jpeg") -> str:
-    object_key = f"users/{datetime.utcnow().strftime('%Y%m%d')}/{uuid.uuid4().hex}.jpg"
-    s3.put_object(Bucket=MINIO_BUCKET, Key=object_key, Body=data, ContentType=content_type)
-    return object_key
+    media_type = next((mime for prefix, mime in image_types if header.startswith(prefix)), "application/octet-stream")
+    if header.startswith(b"RIFF") and header[8:] == b"WEBP":
+        media_type = "image/webp"
+    return FileResponse(path, media_type=media_type, headers={"X-Content-Type-Options": "nosniff"})
 
 # -----------------------------------------------------------------------------
 # Auth
@@ -197,7 +214,7 @@ def require_auth(
         return "admin"
     if creds and verify_token(creds.credentials):
         return "admin"
-    if api_key and KIOSK_API_KEY and hmac.compare_digest(api_key, KIOSK_API_KEY):
+    if api_key and KIOSK_API_KEY and hmac.compare_digest(api_key.encode(), KIOSK_API_KEY.encode()):
         return "kiosk"
     raise HTTPException(401, "not logged in")
 
@@ -216,21 +233,34 @@ class LoginRequest(BaseModel):
     password: str
 
 
+ShortName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+FullName = Annotated[str, StringConstraints(max_length=256)]
+
+
+def validate_serial(serial: str) -> str:
+    if serial in {".", ".."}:
+        raise ValueError("serial number cannot be a dot segment")
+    return serial
+
+
+NewSerial = Annotated[ShortName, AfterValidator(validate_serial)]
+
+
 class CreateType(BaseModel):
-    name: str
+    name: ShortName
 
 
 class CreateUser(BaseModel):
-    username: str
-    full_name: Optional[str] = None
+    username: ShortName
+    full_name: Optional[FullName] = None
 
 
 class UpdateUser(BaseModel):
-    full_name: Optional[str] = None
+    full_name: Optional[FullName] = None
 
 
 class CreateItem(BaseModel):
-    serial_number: str
+    serial_number: NewSerial
     type_id: int
 
 
@@ -241,9 +271,18 @@ class TxRequest(BaseModel):
     note: Optional[str] = None
 
 
+CheckoutHours = Literal[6, 12]
+
+
+class CheckoutRequest(TxRequest):
+    checkout_hours: CheckoutHours
+
+
 class ScanRequest(BaseModel):
     user_id: int
     serial_number: str
+    scan_id: uuid.UUID = Field(description="Use a new ID for each scan and reuse it for retries.")
+    checkout_hours: Optional[CheckoutHours] = None
 
 
 class TxOut(BaseModel):
@@ -267,6 +306,13 @@ class FaceRegisterResponse(BaseModel):
 class FaceEmbeddingIn(BaseModel):
     embedding: List[float]
 
+    @field_validator("embedding")
+    @classmethod
+    def validate_embedding(cls, embedding: List[float]) -> List[float]:
+        if normalized_embedding(embedding) is None:
+            raise ValueError("embedding must contain 512 finite values and have a nonzero norm")
+        return embedding
+
 
 class FaceRecognizeResponse(BaseModel):
     recognized: bool
@@ -286,8 +332,8 @@ class User(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     username = Column(String(128), unique=True, nullable=False)
     full_name = Column(String(256), nullable=True)
-    image_url = Column(Text, nullable=True)   # legacy: old presigned link, no longer used
-    image_key = Column(Text, nullable=True)   # MinIO object key of the reference photo
+    image_url = Column(Text, nullable=True)   # legacy photo URL, used during schema upgrades
+    image_key = Column(Text, nullable=True)   # path relative to the photo folder
     face_embedding = Column(JSONB, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -311,6 +357,7 @@ class Item(Base):
     type_name = Column(String(128), nullable=False)
     holder_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # NULL = in the armory
     taken_at = Column(DateTime(timezone=True), nullable=True)
+    due_at = Column(DateTime(timezone=True), nullable=True)
 
     holder = relationship("User")
 
@@ -326,6 +373,7 @@ class Transaction(Base):
     user_name = Column(String(256), nullable=False)
     quantity = Column(Integer, nullable=False)   # -1 take, +1 return
     note = Column(Text, nullable=True)
+    scan_id = Column(String(36), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     user = relationship("User")
@@ -362,14 +410,20 @@ def migrate_schema():
             "ALTER TABLE items ADD COLUMN IF NOT EXISTS holder_user_id INTEGER REFERENCES users(id)"
         ))
         conn.execute(text("ALTER TABLE items ADD COLUMN IF NOT EXISTS taken_at TIMESTAMPTZ"))
+        conn.execute(text("ALTER TABLE items ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ"))
+        conn.execute(text("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS scan_id VARCHAR(36)"))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS transactions_scan_id_idx "
+            "ON transactions (scan_id) WHERE scan_id IS NOT NULL"
+        ))
 
-        # Old rows stored a presigned link; recover the object key from it.
+        # Old rows stored a photo link; recover the relative path from it.
         conn.execute(
             text(
                 "UPDATE users SET image_key = substring(image_url from :pattern) "
                 "WHERE image_key IS NULL AND image_url IS NOT NULL"
             ),
-            {"pattern": f"/{re.escape(MINIO_BUCKET)}/([^?]+)"},
+            {"pattern": rf"/({PHOTO_KEY_PATTERN})(?:\?|$)"},
         )
 
         if holder_missing:
@@ -389,25 +443,16 @@ def migrate_schema():
             """))
 
 
-def ensure_minio_bucket(attempts: int = 30):
-    for i in range(attempts):
-        try:
-            try:
-                s3.head_bucket(Bucket=MINIO_BUCKET)
-            except s3.exceptions.ClientError:
-                s3.create_bucket(Bucket=MINIO_BUCKET)
-            return
-        except Exception as e:
-            log.info("storage not ready (%s), retrying (%d/%d)", e.__class__.__name__, i + 1, attempts)
-            time.sleep(2)
-    raise RuntimeError("MinIO did not become ready")
-
-
 @app.on_event("startup")
 def startup():
     wait_for_db()
     migrate_schema()
-    ensure_minio_bucket()
+    PHOTO_DIR.mkdir(parents=True, exist_ok=True)
+    log.info("Warming the face detector and embedding model")
+    embedding = compute_embedding(np.zeros((224, 224, 3), dtype=np.uint8), enforce_detection=False)
+    if normalized_embedding(embedding) is None:
+        raise RuntimeError("Face model warm-up did not produce a valid embedding")
+    log.info("Face detector and embedding model are ready")
 
 # -----------------------------------------------------------------------------
 # Helpers
@@ -417,13 +462,18 @@ def get_session():
     return SessionLocal()
 
 
-def cosine_distance(e1: List[float], e2: List[float]) -> float:
-    a = np.array(e1, dtype=np.float32)
-    b = np.array(e2, dtype=np.float32)
-    denom = np.linalg.norm(a) * np.linalg.norm(b)
-    if denom == 0:
-        return 1.0
-    return 1.0 - float((a @ b) / denom)
+def normalized_embedding(values) -> Optional[np.ndarray]:
+    try:
+        vector = np.asarray(values, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if vector.shape != (512,) or not np.isfinite(vector).all():
+        return None
+    scale = np.max(np.abs(vector))
+    if scale == 0:
+        return None
+    scaled = vector / scale
+    return scaled / np.linalg.norm(scaled)
 
 
 def decode_image(data: bytes):
@@ -433,17 +483,24 @@ def decode_image(data: bytes):
     return img
 
 
-def compute_embedding(img) -> Optional[List[float]]:
+def compute_embedding(img, *, enforce_detection: bool = True) -> Optional[List[float]]:
     """Face embedding for the first face in the image, or None if no face is found."""
+    # Model initialization and inference both share one slot per API process.
+    if not FACE_INFERENCE_SLOT.acquire(timeout=FACE_QUEUE_TIMEOUT_SECONDS):
+        raise HTTPException(503, "face recognition is busy; try again", headers={"Retry-After": "1"})
     try:
         reps = DeepFace.represent(
             img_path=img,
             model_name="Facenet512",
             detector_backend="retinaface",
-            enforce_detection=True,
+            enforce_detection=enforce_detection,
         )
     except ValueError:
+        if not enforce_detection:
+            raise
         return None  # DeepFace raises ValueError when no face is detected
+    finally:
+        FACE_INFERENCE_SLOT.release()
     if not reps or reps[0].get("embedding") is None:
         return None
     return reps[0]["embedding"]
@@ -458,6 +515,8 @@ def embedding_from_upload(data: bytes) -> List[float]:
 
 def ensure_face_not_taken(sess, embedding: List[float], user_id: Optional[int]):
     """Refuse a face that already belongs to another user: the kiosk could pick the wrong person."""
+    # Serialize enrollment checks so simultaneous uploads cannot both claim the same face.
+    sess.execute(text("SELECT pg_advisory_xact_lock(512, 1)"))
     match = match_face(sess, embedding, exclude_user_id=user_id)
     if match.recognized:
         raise HTTPException(
@@ -466,13 +525,19 @@ def ensure_face_not_taken(sess, embedding: List[float], user_id: Optional[int]):
 
 
 def match_face(sess, embedding: List[float], exclude_user_id: Optional[int] = None) -> FaceRecognizeResponse:
+    query_vector = normalized_embedding(embedding)
+    if query_vector is None:
+        return FaceRecognizeResponse(recognized=False)
     stmt = select(User).where(User.face_embedding.isnot(None))
     if exclude_user_id is not None:
         stmt = stmt.where(User.id != exclude_user_id)
     users = sess.execute(stmt).scalars().all()
     best_user, best_dist = None, None
     for u in users:
-        dist = cosine_distance(embedding, u.face_embedding)
+        reference = normalized_embedding(u.face_embedding)
+        if reference is None:
+            continue
+        dist = 1.0 - float(np.clip(query_vector @ reference, -1.0, 1.0))
         if best_dist is None or dist < best_dist:
             best_user, best_dist = u, dist
     if best_user is not None and best_dist < FACE_THRESHOLD:
@@ -483,26 +548,33 @@ def match_face(sess, embedding: List[float], exclude_user_id: Optional[int] = No
     return FaceRecognizeResponse(recognized=False, distance=best_dist)
 
 
-def user_out(u: User, request: Optional[Request]) -> dict:
+def user_out(u: User, request: Request) -> dict:
     return {
         "id": u.id,
         "username": u.username,
         "full_name": u.full_name,
-        "image_url": presigned_url(u.image_key, request),
-        "has_face": u.face_embedding is not None,
+        "image_url": photo_url(u.image_key, request),
+        "has_face": normalized_embedding(u.face_embedding) is not None,
     }
 
 
 def item_out(item: Item) -> dict:
     holder = item.holder
+    checked_out = item.holder_user_id is not None
+    now = datetime.now(timezone.utc)
+    due_at = item.due_at if checked_out else None
+    taken_at = item.taken_at if checked_out else None
     return {
         "serial_number": item.serial_number,
         "type_id": item.type_id,
         "type_name": item.type_name,
-        "status": "out" if item.holder_user_id else "in",
+        "status": "out" if checked_out else "in",
         "holder_user_id": item.holder_user_id,
         "holder_name": (holder.full_name or holder.username) if holder else None,
-        "taken_at": item.taken_at,
+        "taken_at": taken_at,
+        "due_at": due_at,
+        "overdue": due_at is not None and now >= due_at,
+        "checked_out_seconds": max(0, int((now - taken_at).total_seconds())) if taken_at else None,
     }
 
 # -----------------------------------------------------------------------------
@@ -518,8 +590,8 @@ def health():
 def login(payload: LoginRequest):
     if not ADMIN_PASSWORD:
         raise HTTPException(400, "login is turned off (AUTH_REQUIRED=false)")
-    ok_user = hmac.compare_digest(payload.username, ADMIN_USERNAME)
-    ok_pass = hmac.compare_digest(payload.password, ADMIN_PASSWORD)
+    ok_user = hmac.compare_digest(payload.username.encode(), ADMIN_USERNAME.encode())
+    ok_pass = hmac.compare_digest(payload.password.encode(), ADMIN_PASSWORD.encode())
     if not (ok_user and ok_pass):
         raise HTTPException(401, "wrong username or password")
     token, expires = make_token(payload.username)
@@ -541,6 +613,51 @@ def create_user(payload: CreateUser):
         except IntegrityError:
             sess.rollback()
             raise HTTPException(400, "username already exists")
+
+
+@app.post("/users/with_photo", dependencies=[Depends(require_admin)])
+def create_user_with_photo(
+    request: Request,
+    username: ShortName = Form(...),
+    full_name: Optional[FullName] = Form(None),
+    file: UploadFile = File(...),
+):
+    data = file.file.read()
+    if not data:
+        raise HTTPException(400, "empty file")
+
+    embedding = embedding_from_upload(data)
+    with get_session() as sess:
+        ensure_face_not_taken(sess, embedding, None)
+        user = User(username=username, full_name=full_name)
+        sess.add(user)
+        try:
+            sess.flush()
+        except IntegrityError:
+            sess.rollback()
+            raise HTTPException(400, "username already exists")
+
+        photo_key = save_photo(data)
+        user.image_key = photo_key
+        user.face_embedding = embedding
+        committed = False
+        try:
+            sess.commit()
+            committed = True
+        finally:
+            if not committed:
+                sess.rollback()
+                try:
+                    (PHOTO_DIR / photo_key).unlink(missing_ok=True)
+                except OSError:
+                    log.exception("Could not remove photo after failed user creation")
+
+        return {
+            "id": user.id,
+            "username": user.username,
+            "image_url": photo_url(photo_key, request),
+            "has_face": True,
+        }
 
 
 @app.get("/users", dependencies=[Depends(require_admin)])
@@ -579,7 +696,13 @@ def delete_user(user_id: int):
 
 
 @app.post("/users/{user_id}/upload_reference", dependencies=[Depends(require_admin)])
-def upload_reference(user_id: int, request: Request, file: UploadFile = File(...)):
+def upload_reference(
+    user_id: int,
+    request: Request,
+    file: UploadFile = File(...),
+    full_name: Optional[FullName] = Form(None),
+    update_name: bool = Form(False),
+):
     """Store the user's reference photo AND the face data the kiosk recognises them by."""
     data = file.file.read()
     if not data:
@@ -592,18 +715,16 @@ def upload_reference(user_id: int, request: Request, file: UploadFile = File(...
 
         embedding = embedding_from_upload(data)  # refuse photos without a face before storing anything
         ensure_face_not_taken(sess, embedding, user_id)
-        try:
-            object_key = upload_bytes_to_minio(data, file.content_type or "image/jpeg")
-        except Exception as e:
-            raise HTTPException(500, f"upload failed: {e}")
-
-        user.image_key = object_key
+        photo_key = save_photo(data)
+        user.image_key = photo_key
         user.face_embedding = embedding
+        if update_name:
+            user.full_name = full_name
         sess.commit()
         return {
             "user_id": user.id,
-            "image_url": presigned_url(object_key, request),
-            "object_key": object_key,
+            "image_url": photo_url(photo_key, request),
+            "object_key": photo_key,
             "has_face": True,
         }
 
@@ -614,7 +735,7 @@ def upload_reference(user_id: int, request: Request, file: UploadFile = File(...
 @app.post("/register", response_model=FaceRegisterResponse, dependencies=[Depends(require_admin)])
 def face_register(
     request: Request,
-    name: str = Query(...),
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] = Query(...),
     user_id: Optional[int] = Query(None),
     file: UploadFile = File(...),
 ):
@@ -626,33 +747,29 @@ def face_register(
     embedding = embedding_from_upload(data)
     with get_session() as sess:
         ensure_face_not_taken(sess, embedding, user_id)
-    try:
-        object_key = upload_bytes_to_minio(data, file.content_type or "image/jpeg")
-    except Exception as e:
-        raise HTTPException(500, f"upload failed: {e}")
-
-    with get_session() as sess:
         if user_id is None:
             username = name.lower().replace(" ", "_")
-            u = User(username=username, full_name=name, image_key=object_key, face_embedding=embedding)
+            if len(username) > 128:
+                raise HTTPException(422, "generated username exceeds 128 characters")
+            u = User(username=username, full_name=name)
             sess.add(u)
-            try:
-                sess.commit()
-                sess.refresh(u)
-                user_id = u.id
-            except IntegrityError:
-                sess.rollback()
-                raise HTTPException(400, "username already exists")
         else:
             u = sess.get(User, user_id)
             if not u:
                 raise HTTPException(404, "user not found")
             u.full_name = name
-            u.image_key = object_key
-            u.face_embedding = embedding
-            sess.commit()
+        try:
+            sess.flush()  # Check database constraints before saving the photo.
+        except IntegrityError:
+            sess.rollback()
+            raise HTTPException(400, "username already exists")
+        photo_key = save_photo(data)
+        u.image_key = photo_key
+        u.face_embedding = embedding
+        user_id = u.id
+        sess.commit()
 
-        return {"message": "User registered", "user_id": user_id, "image_url": presigned_url(object_key, request)}
+        return {"message": "User registered", "user_id": user_id, "image_url": photo_url(photo_key, request)}
 
 
 @app.post("/users/{user_id}/face_embedding", dependencies=[Depends(require_admin)])
@@ -661,6 +778,7 @@ def set_face_embedding(user_id: int, payload: FaceEmbeddingIn):
         u = sess.get(User, user_id)
         if not u:
             raise HTTPException(404, "user not found")
+        ensure_face_not_taken(sess, payload.embedding, user_id)
         u.face_embedding = payload.embedding
         sess.commit()
         return {"message": "embedding saved", "user_id": u.id}
@@ -766,7 +884,7 @@ def list_items():
         return [item_out(i) for i in items]
 
 
-@app.get("/items/{serial_number}", dependencies=[Depends(require_auth)])
+@app.get("/items/{serial_number:path}", dependencies=[Depends(require_auth)])
 def get_item(serial_number: str):
     with get_session() as sess:
         item = sess.get(Item, serial_number)
@@ -775,7 +893,7 @@ def get_item(serial_number: str):
         return item_out(item)
 
 
-@app.delete("/items/{serial_number}", dependencies=[Depends(require_admin)])
+@app.delete("/items/{serial_number:path}", dependencies=[Depends(require_admin)])
 def delete_item(serial_number: str):
     with get_session() as sess:
         item = sess.execute(select(Item).where(Item.serial_number == serial_number).with_for_update()).scalar_one_or_none()
@@ -796,9 +914,29 @@ def delete_item(serial_number: str):
 # Take / return
 # -----------------------------------------------------------------------------
 
-def _record_transaction(user_id: int, serial_number: str, action: str, note: Optional[str]):
-    """action is 'take' or 'return'. Each serial number is a single item."""
+def _record_transaction(
+    user_id: int,
+    serial_number: str,
+    action: Optional[str],
+    note: Optional[str],
+    scan_id: Optional[uuid.UUID] = None,
+    *,
+    checkout_hours: Optional[CheckoutHours] = None,
+):
+    """Choose the action for a kiosk scan while holding the item lock."""
     with get_session() as sess:
+        if scan_id is not None:
+            # Serialize retries before looking up the transaction, even if the payload changed.
+            lock_key = int.from_bytes(scan_id.bytes[:8], byteorder="big", signed=True)
+            sess.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
+            previous = sess.execute(
+                select(Transaction).where(Transaction.scan_id == str(scan_id))
+            ).scalar_one_or_none()
+            if previous is not None:
+                if previous.user_id != user_id or previous.sku != serial_number:
+                    raise HTTPException(409, "scan ID was already used for a different user or item")
+                return previous
+
         user = sess.get(User, user_id)
         if not user:
             raise HTTPException(404, f"user not found: {user_id}")
@@ -807,15 +945,26 @@ def _record_transaction(user_id: int, serial_number: str, action: str, note: Opt
         if not item:
             raise HTTPException(404, f"item not found: {serial_number}")
 
+        if action is None:
+            # Supplying a duration explicitly requests a checkout. A change in the
+            # holder while the kiosk prompts must never turn that into a return.
+            action = "return" if checkout_hours is None and item.holder_user_id == user_id else "take"
+            note = f"kiosk {action}"
+
         type_row = sess.execute(select(Type).where(Type.id == item.type_id).with_for_update()).scalar_one()
 
         if action == "take":
             if item.holder_user_id is not None:
                 holder = item.holder
                 raise HTTPException(409, f"{serial_number} is already taken by {holder.full_name or holder.username}")
+            if checkout_hours is None:
+                raise HTTPException(422, {
+                    "code": "checkout_duration_required",
+                    "message": "Choose a checkout period of 6 or 12 hours.",
+                })
             item.holder_user_id = user.id
             item.taken_at = datetime.now(timezone.utc)
-            type_row.quantity -= 1
+            item.due_at = item.taken_at + timedelta(hours=checkout_hours)
             change = -1
         else:
             if item.holder_user_id is None:
@@ -826,9 +975,10 @@ def _record_transaction(user_id: int, serial_number: str, action: str, note: Opt
                 note = f"{note} ({on_behalf})" if note else on_behalf
             item.holder_user_id = None
             item.taken_at = None
-            type_row.quantity += 1
+            item.due_at = None
             change = 1
 
+        type_row.quantity += change
         tx = Transaction(
             sku=item.serial_number,
             type_id=type_row.id,
@@ -837,6 +987,7 @@ def _record_transaction(user_id: int, serial_number: str, action: str, note: Opt
             user_name=user.full_name or user.username,
             quantity=change,
             note=note,
+            scan_id=str(scan_id) if scan_id is not None else None,
         )
         sess.add(tx)
         sess.commit()
@@ -850,9 +1001,11 @@ def _check_qty(qty: int):
 
 
 @app.post("/take", response_model=TxOut, dependencies=[Depends(require_admin)])
-def take(payload: TxRequest):
+def take(payload: CheckoutRequest):
     _check_qty(payload.qty)
-    return _record_transaction(payload.user_id, payload.serial_number, "take", payload.note)
+    return _record_transaction(
+        payload.user_id, payload.serial_number, "take", payload.note, checkout_hours=payload.checkout_hours,
+    )
 
 
 @app.post("/return", response_model=TxOut, dependencies=[Depends(require_admin)])
@@ -863,14 +1016,11 @@ def return_item(payload: TxRequest):
 
 @app.post("/scan", dependencies=[Depends(require_auth)])
 def scan(payload: ScanRequest):
-    """Kiosk: return the item if this user holds it, otherwise take it."""
-    with get_session() as sess:
-        item = sess.get(Item, payload.serial_number)
-        if not item:
-            raise HTTPException(404, f"item not found: {payload.serial_number}")
-        action = "return" if item.holder_user_id == payload.user_id else "take"
-    note = f"kiosk {action}"
-    tx = _record_transaction(payload.user_id, payload.serial_number, action, note)
+    """Return the holder's item or check an available item out with a selected duration."""
+    tx = _record_transaction(
+        payload.user_id, payload.serial_number, None, None, payload.scan_id, checkout_hours=payload.checkout_hours,
+    )
+    action = "return" if tx.quantity > 0 else "take"
     return {"action": action, "transaction": TxOut.model_validate(tx, from_attributes=True)}
 
 # -----------------------------------------------------------------------------

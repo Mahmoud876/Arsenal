@@ -19,10 +19,13 @@ export function EditUserDialog({ user }: { user: User }) {
 
   const mutation = useMutation({
     mutationFn: async () => {
-      if (fullName.trim() !== (user.full_name ?? '')) {
-        await api.updateUser(user.id, { full_name: fullName.trim() || null });
+      const name = fullName.trim();
+      const nameChanged = name !== (user.full_name ?? '');
+      if (imageFile) {
+        await api.uploadUserImage(user.id, imageFile, nameChanged ? name || null : undefined);
+      } else if (nameChanged) {
+        await api.updateUser(user.id, { full_name: name || null });
       }
-      if (imageFile) await api.uploadUserImage(user.id, imageFile);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['users'] });

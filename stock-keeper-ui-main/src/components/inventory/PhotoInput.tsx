@@ -6,10 +6,11 @@ interface PhotoInputProps {
   id: string;
   label: string;
   onChange: (file: File | null) => void;
+  required?: boolean;
 }
 
 /** File picker for a face photo, with a round preview. */
-export function PhotoInput({ id, label, onChange }: PhotoInputProps) {
+export function PhotoInput({ id, label, onChange, required = false }: PhotoInputProps) {
   const [preview, setPreview] = useState<string | null>(null);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -27,7 +28,7 @@ export function PhotoInput({ id, label, onChange }: PhotoInputProps) {
   return (
     <div>
       <Label htmlFor={id}>{label}</Label>
-      <Input id={id} type="file" accept="image/*" onChange={handleChange} />
+      <Input id={id} type="file" accept="image/*" onChange={handleChange} required={required} />
       <p className="text-xs text-muted-foreground mt-1">
         A clear, front-facing photo. The kiosk recognises the user from it.
       </p>
